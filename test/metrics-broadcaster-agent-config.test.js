@@ -311,9 +311,9 @@ test('Agent survives hibernation without becoming a dashboard subscriber', async
   const first = makeBroadcaster(sockets);
   first.state.acceptWebSocket = socket => sockets.push(socket);
   first._acceptAgentWebSocket(ws, { kind: 'agent-report', serverId: 'a', authenticated: true });
-  const resumed = makeBroadcaster(sockets);
+  const resumed = makeBroadcaster(sockets, { REALTIME_MIN_SECONDS: "10" });
   const health = await (await resumed.fetch(new Request('https://do/health'))).json();
-  assert.deepEqual(health, { ok: true, subscribers: 0, sockets: 1, agentSockets: 1 });
+  assert.deepEqual(health, { ok: true, subscribers: 0, sockets: 1, agentSockets: 1, realtimeMinSeconds: 10 });
   let received;
   resumed._handleAgentReportMessage = async (_, data, session) => { received = [data, session.serverId]; };
   await resumed.webSocketMessage(ws, 'report');

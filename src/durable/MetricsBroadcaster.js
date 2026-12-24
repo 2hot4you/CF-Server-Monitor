@@ -295,6 +295,7 @@ export class MetricsBroadcaster {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    this.realtimeMinSeconds = Math.min(60, Math.max(0, Number(env?.REALTIME_MIN_SECONDS) || 0));
     // 仅用于新页面快速接上最近一包数据；DO 重启或休眠回收后允许自然丢失。
     this.latestReportUpdates = new Map();
     this.resourceAlertWindows = new Map();
@@ -1155,7 +1156,7 @@ export class MetricsBroadcaster {
       Number(reportIntervalMs) || AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS
     );
     return state.frontendActive
-      ? Math.max(normalizedWssReportIntervalMs, (Number(this.env.REALTIME_MIN_SECONDS) || 0) * 1000)
+      ? Math.max(normalizedWssReportIntervalMs, this.realtimeMinSeconds * 1000)
       : normalizedReportIntervalMs;
   }
 
@@ -1752,7 +1753,7 @@ export class MetricsBroadcaster {
       const subscribers = this._getFrontendSubscriberCount();
       const agentSockets = this._getAgentReportWebSockets().length;
       const sockets = this.state.getWebSockets().length;
-      return new Response(JSON.stringify({ ok: true, subscribers, sockets, agentSockets }), {
+      return new Response(JSON.stringify({ ok: true, subscribers, sockets, agentSockets, realtimeMinSeconds: this.realtimeMinSeconds }), {
         headers: { 'Content-Type': 'application/json' }
       });
     }
