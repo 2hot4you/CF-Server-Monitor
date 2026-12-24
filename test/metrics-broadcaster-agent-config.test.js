@@ -263,7 +263,7 @@ test('Durable Object rechecks Agent WSS schedule before accepting a socket', asy
   const body = await response.json();
   assert.equal(body.text, 'wss_schedule_inactive');
   assert.equal(body.connection_mode, 'http');
-  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
+  assert.equal(broadcaster._getAgentReportWebSockets().length, 0);
 });
 
 test('Durable Object rejects Agent WSS upgrade when report is disabled', async () => {
@@ -286,7 +286,7 @@ test('Durable Object rejects Agent WSS upgrade when report is disabled', async (
   assert.equal(body.code, 409);
   assert.equal(body.text, 'wss_disabled');
   assert.equal(body.connection_mode, 'http');
-  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
+  assert.equal(broadcaster._getAgentReportWebSockets().length, 0);
 });
 
 test('WSS agent config state only requests ack for fields in current report', () => {
@@ -301,48 +301,29 @@ test('WSS agent config state only requests ack for fields in current report', ()
   );
 });
 
-test('WSS agent standard WebSocket adapter preserves attachment state', async () => {
-  const broadcaster = makeBroadcaster();
-  const listeners = {};
-  const sent = [];
-  let accepted = false;
-  const server = {
-    accept() {
-      accepted = true;
-    },
-    send(message) {
-      sent.push(message);
-    },
-    close() {},
-    addEventListener(type, handler) {
-      listeners[type] = handler;
-    }
+test('Agent survives hibernation without becoming a dashboard subscriber', async () => {
+  const sockets = [];
+  let attachment;
+  const ws = {
+    serializeAttachment(value) { attachment = structuredClone(value); },
+    deserializeAttachment() { return structuredClone(attachment); }
   };
+  const first = makeBroadcaster(sockets);
+  first.state.acceptWebSocket = socket => sockets.push(socket);
+  first._acceptAgentWebSocket(ws, { kind: 'agent-report', serverId: 'a', authenticated: true });
+  const resumed = makeBroadcaster(sockets);
+  const health = await (await resumed.fetch(new Request('https://do/health'))).json();
+  assert.deepEqual(health, { ok: true, subscribers: 0, sockets: 1, agentSockets: 1 });
+  let received;
+  resumed._handleAgentReportMessage = async (_, data, session) => { received = [data, session.serverId]; };
+  await resumed.webSocketMessage(ws, 'report');
+  assert.deepEqual(received, ['report', 'a']);
+});
 
-  let finish;
-  const handled = new Promise(resolve => {
-    finish = resolve;
-  });
-  broadcaster._handleAgentReportMessage = async (ws, rawMessage, attachment) => {
-    assert.equal(rawMessage, '{"metrics":{}}');
-    assert.equal(attachment.kind, 'agent-report');
-    ws.serializeAttachment({ ...attachment, authenticated: true, serverId: 'server-1' });
-    ws.send('ok');
-    finish();
-  };
-
-  const ws = broadcaster._acceptStandardAgentWebSocket(server, { kind: 'agent-report' });
-  assert.equal(accepted, true);
-  assert.equal(broadcaster.standardAgentWebSocketCount, 1);
-
-  listeners.message({ data: '{"metrics":{}}' });
-  await handled;
-
-  assert.equal(ws.deserializeAttachment().serverId, 'server-1');
-  assert.deepEqual(sent, ['ok']);
-
-  listeners.close();
-  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
+test('dynamic ACK uses 10s with viewers and 60s without them', () => {
+  const b = makeBroadcaster([], { REALTIME_MIN_SECONDS: '10' });
+  assert.equal(b._getAgentNextWssReportAfterMs(5000, 60000, true), 10000);
+  assert.equal(b._getAgentNextWssReportAfterMs(5000, 60000, false), 60000);
 });
 
 test('WSS agent ack suggests configured realtime or idle report interval', () => {
@@ -1279,7 +1260,7 @@ test('WSS history persistence carries pending history aggregates into next D1 wr
       };
     }
   };
-  const broadcaster = makeBroadcaster([], { DB: db });
+  let broadcaster = makeBroadcaster([], { DB: db });
   const originalNow = Date.now;
   let now = Date.UTC(2026, 0, 1, 0, 0, 0);
   let attachment = {
@@ -1314,6 +1295,7 @@ test('WSS history persistence carries pending history aggregates into next D1 wr
     assert.equal(skipped.persisted, false);
     assert.equal(savedRows.length, 0);
 
+    broadcaster = makeBroadcaster([], { DB: db }); // wake with only the socket attachment
     now += 61_000;
     const persisted = await broadcaster._persistAgentHistoryIfDue(ws, attachment, {
       serverId: 'server-1',

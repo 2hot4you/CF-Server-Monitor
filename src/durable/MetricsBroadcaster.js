@@ -10,7 +10,7 @@
 //
 // - 前端订阅连接使用 DO WebSocket Hibernation API，闲置时休眠以节省资源。
 //   通过 setWebSocketAutoResponse 自动响应 ping，无需唤醒 DO。
-// - Agent 上报连接使用标准 WebSocket API，避免高频指标消息计为 hibernation wakeup。
+// - Agent 连接同样可休眠，认证与未落库的分钟聚合随连接保存。
 
 import { saveMetricsHistory } from '../database/schema.js';
 import { evaluateTrafficAlert } from '../services/notification.js';
@@ -304,8 +304,11 @@ export class MetricsBroadcaster {
     this.resourceAlertCacheActiveUntil = 0;
     this.agentServerDetails = new Map();
     this.agentHistoryWrites = new Map();
-    this.standardAgentWebSocketCount = 0;
-    this.standardAgentWebSockets = new Set();
+    // Restore the alert sampling window from live connections without extra storage writes.
+    for (const socket of this._getAgentReportWebSockets()) {
+      this.resourceAlertCacheActiveUntil = Math.max(this.resourceAlertCacheActiveUntil,
+        socket.deserializeAttachment().alertActiveUntil || 0);
+    }
     this.lastAgentRealtimeHintAt = 0;
     this.pendingFrontendBroadcasts = new Map();
     this.frontendBroadcastTimer = null;
@@ -465,14 +468,9 @@ export class MetricsBroadcaster {
   }
 
   _getAgentReportWebSockets() {
-    const sockets = new Set(this.standardAgentWebSockets);
-    for (const ws of this.state.getWebSockets()) {
-      const attachment = ws.deserializeAttachment();
-      if (attachment?.kind === AGENT_REPORT_KIND) {
-        sockets.add(ws);
-      }
-    }
-    return Array.from(sockets);
+    return this.state.getWebSockets().filter(ws =>
+      ws.deserializeAttachment()?.kind === AGENT_REPORT_KIND
+    );
   }
 
   _isWebSocketUpgrade(request) {
@@ -486,44 +484,10 @@ export class MetricsBroadcaster {
     } catch (_) {}
   }
 
-  _acceptStandardAgentWebSocket(server, initialAttachment) {
-    // Agent 上报连接使用标准 WebSocket API，避免每条业务消息都成为 hibernation wakeup。
-    // 代价是只要 Agent 长连接存在，本 DO 就不能休眠，会持续产生 duration。
-    server.accept();
-
-    const session = { attachment: initialAttachment || {} };
-    const ws = {
-      send: data => server.send(data),
-      close: (code, reason) => server.close(code, reason),
-      serializeAttachment(value) {
-        session.attachment = value || {};
-      },
-      deserializeAttachment() {
-        return session.attachment;
-      }
-    };
-
-    this.standardAgentWebSocketCount += 1;
-    this.standardAgentWebSockets.add(ws);
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      this.standardAgentWebSocketCount = Math.max(0, this.standardAgentWebSocketCount - 1);
-      this.standardAgentWebSockets.delete(ws);
-    };
-
-    server.addEventListener('message', event => {
-      this._handleAgentReportMessage(ws, event.data, ws.deserializeAttachment())
-        .catch(error => {
-          console.warn('[update-ws] Agent standard WebSocket message failed:', error?.message || error);
-          this._closeWsWithError(ws, 'Internal error', 500);
-        });
-    });
-    server.addEventListener('close', cleanup);
-    server.addEventListener('error', cleanup);
-
-    return ws;
+  _acceptAgentWebSocket(server, initialAttachment) {
+    this.state.acceptWebSocket(server);
+    server.serializeAttachment({ ...initialAttachment, alertActiveUntil: this.resourceAlertCacheActiveUntil });
+    return server;
   }
 
   _closeWsWithError(ws, message, code = 400, extra = {}, closeCode = WS_POLICY_VIOLATION, closeReason = message) {
@@ -785,6 +749,7 @@ export class MetricsBroadcaster {
         : this._getWssReportIntervalMs(serverDetail));
     const nextAttachment = {
       ...attachment,
+      ...ws.deserializeAttachment?.(),
       kind: AGENT_REPORT_KIND,
       authenticated: true,
       serverId,
@@ -1190,7 +1155,7 @@ export class MetricsBroadcaster {
       Number(reportIntervalMs) || AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS
     );
     return state.frontendActive
-      ? normalizedWssReportIntervalMs
+      ? Math.max(normalizedWssReportIntervalMs, (Number(this.env.REALTIME_MIN_SECONDS) || 0) * 1000)
       : normalizedReportIntervalMs;
   }
 
@@ -1254,7 +1219,9 @@ export class MetricsBroadcaster {
   async _persistAgentHistoryIfDue(ws, attachment, payload) {
     const serverId = String(payload.serverId || '');
     const now = Date.now();
-    const state = this.agentHistoryWrites.get(serverId) || {};
+    const state = this.agentHistoryWrites.get(serverId) || {
+      pendingHistoryAggregate: attachment.pendingHistoryAggregate
+    };
     const currentAggregate = payload.historyAggregate ||
       collectHistoryMetricAggregates([{ metrics: payload.metrics }]);
 
@@ -1286,6 +1253,10 @@ export class MetricsBroadcaster {
     if (lastWriteTs > 0 && now < nextWriteTs) {
       state.lastD1WriteTs = lastWriteTs;
       this.agentHistoryWrites.set(serverId, state);
+      ws.serializeAttachment({
+        ...ws.deserializeAttachment(),
+        pendingHistoryAggregate: state.pendingHistoryAggregate
+      });
       return { persisted: false, nextD1WriteAfterMs: nextWriteTs - now };
     }
 
@@ -1331,6 +1302,7 @@ export class MetricsBroadcaster {
       const currentAttachment = ws.deserializeAttachment() || attachment;
       ws.serializeAttachment({
         ...currentAttachment,
+        pendingHistoryAggregate: state.pendingHistoryAggregate,
         lastD1WriteTs: persistedAt
       });
       return {
@@ -1489,7 +1461,7 @@ export class MetricsBroadcaster {
     nextHour.setUTCMinutes(60, 0, 0);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    const agentSocket = this._acceptStandardAgentWebSocket(server, {
+    const agentSocket = this._acceptAgentWebSocket(server, {
       kind: AGENT_REPORT_KIND,
       authenticated: false,
       serverId: '',
@@ -1756,6 +1728,12 @@ export class MetricsBroadcaster {
       }
 
       this._activateResourceAlertCache();
+      for (const socket of this._getAgentReportWebSockets()) {
+        socket.serializeAttachment({
+          ...socket.deserializeAttachment(),
+          alertActiveUntil: this.resourceAlertCacheActiveUntil
+        });
+      }
       await this._ensureResourceAlertSnapshotLoaded();
       const result = await this._evaluateResourceAlertRules(normalizedRules.rules, {
         resultFormat: body?.resultFormat
@@ -1772,8 +1750,8 @@ export class MetricsBroadcaster {
     // ── 3) 健康检查 ────────────────────────────────────
     if (method === 'GET' && (path === '/health' || path.endsWith('/health'))) {
       const subscribers = this._getFrontendSubscriberCount();
-      const agentSockets = this.standardAgentWebSocketCount;
-      const sockets = this.state.getWebSockets().length + agentSockets;
+      const agentSockets = this._getAgentReportWebSockets().length;
+      const sockets = this.state.getWebSockets().length;
       return new Response(JSON.stringify({ ok: true, subscribers, sockets, agentSockets }), {
         headers: { 'Content-Type': 'application/json' }
       });
@@ -1938,6 +1916,15 @@ export class MetricsBroadcaster {
     }
 
     await this._persistResourceAlertSnapshotIfNeeded(now);
+    // Flush a burst before hibernation, without writing the whole window on every frame.
+    if (this.resourceAlertSnapshotDirty && !this.alertFlushTimer && this._getAgentReportWebSockets().length) {
+      this.alertFlushTimer = setTimeout(() => {
+        this.alertFlushTimer = null;
+        if (this.resourceAlertSnapshotDirty) {
+          this.state.waitUntil(this._persistResourceAlertSnapshotIfNeeded(Date.now(), true));
+        }
+      }, 1000);
+    }
   }
 
   async _persistResourceAlertSnapshotIfNeeded(now = Date.now(), force = false) {
@@ -2153,7 +2140,7 @@ export class MetricsBroadcaster {
   async webSocketMessage(ws, message) {
     const attachment = ws.deserializeAttachment() || {};
     if (attachment.kind === AGENT_REPORT_KIND) {
-      // 与标准 WebSocket 路径保持一致：未捕获异常会直接抛给 DO runtime，可能重置整个对象。
+      // 单个探针的异常不能重置整个广播对象。
       try {
         await this._handleAgentReportMessage(ws, message, attachment);
       } catch (error) {

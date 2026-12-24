@@ -13,6 +13,10 @@ keep_vars = true
 [triggers]
 crons = ["*/1 * * * *", "0 * * * *"]
 
+# Dynamic ACK interval. Keep the agent protocol setting within its 1–5s range.
+[vars]
+REALTIME_MIN_SECONDS = "10"
+
 [assets]
 directory = "./dist"
 binding = "ASSETS"
