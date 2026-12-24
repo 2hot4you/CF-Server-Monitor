@@ -1296,7 +1296,7 @@ test('WSS history persistence carries pending history aggregates into next D1 wr
     assert.equal(savedRows.length, 0);
 
     broadcaster = makeBroadcaster([], { DB: db }); // wake with only the socket attachment
-    now += 61_000;
+    now += 59_500; // network jitter must not skip the next minute
     const persisted = await broadcaster._persistAgentHistoryIfDue(ws, attachment, {
       serverId: 'server-1',
       historyPartitionId: 42,
@@ -1323,6 +1323,11 @@ test('WSS history persistence carries pending history aggregates into next D1 wr
       ),
       false
     );
+    const duplicate = await broadcaster._persistAgentHistoryIfDue(ws, attachment, {
+      serverId: 'server-1', reportIntervalMs: 60000, metrics: { cpu: 15 }, timestamp: now
+    });
+    assert.equal(duplicate.persisted, false);
+    assert.equal(savedRows.length, 1);
   } finally {
     Date.now = originalNow;
   }

@@ -1251,7 +1251,10 @@ export class MetricsBroadcaster {
     );
     const nextWriteTs = lastWriteTs + intervalMs;
 
-    if (lastWriteTs > 0 && now < nextWriteTs) {
+    // The last write time includes D1 latency. A slightly early 60s packet
+    // must not wait a second full idle interval before it can be saved.
+    const jitterMs = Math.min(1000, intervalMs * 0.02);
+    if (lastWriteTs > 0 && now + jitterMs < nextWriteTs) {
       state.lastD1WriteTs = lastWriteTs;
       this.agentHistoryWrites.set(serverId, state);
       ws.serializeAttachment({
